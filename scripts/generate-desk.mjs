@@ -271,7 +271,7 @@ function renderDeskSvg({ commits, env, services }) {
     return `<rect x="${350 + i * 14.5}" y="386" width="11.5" height="6.5" rx="1" fill="#293548"/>`;
   }).join("");
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Saransh Verma — Full-Stack & AI Engineer live retro desk">
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Saransh Verma — Full-Stack &amp; AI Engineer live retro desk">
   <defs>
     <linearGradient id="wallGrad" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#111827"/>

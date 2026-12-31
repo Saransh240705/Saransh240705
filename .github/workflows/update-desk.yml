@@ -29,6 +29,8 @@ jobs:
         run: node scripts/generate-desk.mjs
 
       - name: Force-push SVG to orphan assets branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd dist
           git init -b assets
