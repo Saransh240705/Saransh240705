@@ -12,8 +12,12 @@ const esc = (str = "") =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
 
-const truncate = (str, max = 38) =>
-  str.length > max ? `${str.slice(0, max - 1)}…` : str;
+const truncate = (str = "", max = 38) => {
+  const chars = [...String(str)];
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
+};
+
+const formatCount = (n) => Number(n || 0).toLocaleString("en-US");
 
 function timeAgo(isoDate) {
   const sec = Math.max(1, Math.floor((Date.now() - new Date(isoDate).getTime()) / 1000));
@@ -23,73 +27,250 @@ function timeAgo(isoDate) {
   return `${Math.floor(sec / 2592000)}mo`;
 }
 
-// 1. Live GitHub Commits (pulls real commits directly from your recently pushed public repos)
-async function fetchRecentCommits() {
+const LANG_COLORS = {
+  TypeScript: "#3178c6",
+  JavaScript: "#f1e05a",
+  Python: "#3572A5",
+  CSS: "#8b5cf6",
+  HTML: "#e34c26",
+  Go: "#00ADD8",
+  Rust: "#dea584",
+  Shell: "#89e051",
+  C: "#555555",
+  "C++": "#f34b7d",
+  Java: "#b07219",
+};
+
+function ghHeaders() {
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": "saransh-readme-engine",
   };
-  if (process.env.GITHUB_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const token = process.env.GH_STATS_TOKEN || process.env.GITHUB_TOKEN;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
-
-  try {
-    const reposRes = await fetch(
-      `https://api.github.com/users/${USERNAME}/repos?sort=pushed&per_page=8&type=owner`,
-      { headers, signal: AbortSignal.timeout(6000) }
-    );
-    if (!reposRes.ok) throw new Error(`Repos HTTP ${reposRes.status}`);
-    const repos = await reposRes.json();
-
-    const targets = repos
-      .filter((r) => !r.fork && r.name.toLowerCase() !== USERNAME.toLowerCase())
-      .slice(0, 5);
-
-    const commitLists = await Promise.all(
-      targets.map(async (repo) => {
-        try {
-          const cRes = await fetch(
-            `https://api.github.com/repos/${USERNAME}/${repo.name}/commits?per_page=3`,
-            { headers, signal: AbortSignal.timeout(5000) }
-          );
-          if (!cRes.ok) return [];
-          const list = await cRes.json();
-          return list
-            .filter((c) => !c.commit?.author?.name?.includes("[bot]"))
-            .map((c) => ({
-              sha: c.sha.slice(0, 7),
-              repo: truncate(repo.name, 16),
-              msg: truncate(c.commit.message.split("\n")[0].trim(), 38),
-              date: c.commit.author?.date || c.commit.committer?.date || new Date().toISOString(),
-            }));
-        } catch {
-          return [];
-        }
-      })
-    );
-
-    const merged = commitLists
-      .flat()
-      .sort((a, b) => new Date(b.date) - new Date(a.date))
-      .slice(0, 6)
-      .map((c) => ({ ...c, ago: timeAgo(c.date) }));
-
-    if (merged.length > 0) return merged;
-  } catch (err) {
-    console.warn("GitHub commit fetch error:", err.message);
-  }
-
-  return [
-    { sha: "offline", repo: "github-api", msg: "waiting for next sync...", ago: "now" },
-  ];
+  return headers;
 }
 
-// 2. Live Delhi Weather + AQI (IST)
+// 1. Live GitHub profile, repos, languages, recent commits & PRs
+async function fetchGitHubData() {
+  const headers = ghHeaders();
+  const fallback = {
+    followers: 5,
+    publicRepos: 42,
+    totalStars: 3,
+    totalPRs: 39,
+    languages: [
+      { name: "JavaScript", color: "#f1e05a", count: 11 },
+      { name: "TypeScript", color: "#3178c6", count: 7 },
+      { name: "CSS", color: "#8b5cf6", count: 9 },
+      { name: "HTML", color: "#e34c26", count: 7 },
+      { name: "Python", color: "#3572A5", count: 2 },
+    ],
+    commits: [
+      { sha: "offline", repo: "github-api", msg: "waiting for next sync...", ago: "now" },
+    ],
+  };
+
+  try {
+    const [userRes, reposRes, prRes] = await Promise.all([
+      fetch(`https://api.github.com/users/${USERNAME}`, {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      }),
+      fetch(`https://api.github.com/users/${USERNAME}/repos?sort=pushed&per_page=100&type=owner`, {
+        headers,
+        signal: AbortSignal.timeout(7000),
+      }),
+      fetch(`https://api.github.com/search/issues?q=type:pr+author:${USERNAME}`, {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      }),
+    ]);
+
+    const user = userRes.ok ? await userRes.json() : null;
+    const repos = reposRes.ok ? await reposRes.json() : [];
+    const prData = prRes.ok ? await prRes.json() : null;
+
+    const totalStars = Array.isArray(repos)
+      ? repos.reduce((sum, r) => sum + (r.stargazers_count || 0), 0)
+      : fallback.totalStars;
+
+    // Language tally for shelf books (non-fork owned repos)
+    const langMap = new Map();
+    if (Array.isArray(repos)) {
+      for (const r of repos) {
+        if (r.fork || !r.language) continue;
+        langMap.set(r.language, (langMap.get(r.language) || 0) + 1);
+      }
+    }
+    const languages =
+      langMap.size > 0
+        ? [...langMap.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 6)
+            .map(([name, count]) => ({
+              name,
+              count,
+              color: LANG_COLORS[name] || "#38bdf8",
+            }))
+        : fallback.languages;
+
+    // Recent public commits across top 5 recently pushed original repos
+    let commits = fallback.commits;
+    if (Array.isArray(repos) && repos.length > 0) {
+      const targets = repos
+        .filter((r) => !r.fork && r.name.toLowerCase() !== USERNAME.toLowerCase())
+        .slice(0, 5);
+
+      const lists = await Promise.all(
+        targets.map(async (repo) => {
+          try {
+            const cRes = await fetch(
+              `https://api.github.com/repos/${USERNAME}/${repo.name}/commits?per_page=3`,
+              { headers, signal: AbortSignal.timeout(5000) }
+            );
+            if (!cRes.ok) return [];
+            const list = await cRes.json();
+            return list
+              .filter((c) => !c.commit?.author?.name?.includes("[bot]"))
+              .map((c) => ({
+                sha: c.sha.slice(0, 7),
+                repo: truncate(repo.name, 11),
+                msg: truncate(c.commit.message.split("\n")[0].trim(), 34),
+                date: c.commit.author?.date || c.commit.committer?.date || new Date().toISOString(),
+              }));
+          } catch {
+            return [];
+          }
+        })
+      );
+
+      const merged = lists
+        .flat()
+        .sort((a, b) => new Date(b.date) - new Date(a.date))
+        .slice(0, 7)
+        .map((c) => ({ ...c, ago: timeAgo(c.date) }));
+
+      if (merged.length > 0) commits = merged;
+    }
+
+    // Optional GH_STATS_TOKEN gives full PR count including private repos
+    let totalPRs =
+      typeof prData?.total_count === "number" ? prData.total_count : fallback.totalPRs;
+    if (process.env.GH_STATS_TOKEN) {
+      try {
+        const gRes = await fetch("https://api.github.com/graphql", {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: `{ user(login: "${USERNAME}") { pullRequests(states: [OPEN, CLOSED, MERGED]) { totalCount } } }`,
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (gRes.ok) {
+          const g = await gRes.json();
+          const cnt = g?.data?.user?.pullRequests?.totalCount;
+          if (typeof cnt === "number") totalPRs = cnt;
+        }
+      } catch {
+        // fall back to public PR search count
+      }
+    }
+
+    return {
+      followers: user?.followers ?? fallback.followers,
+      publicRepos: user?.public_repos ?? fallback.publicRepos,
+      totalStars,
+      totalPRs,
+      languages,
+      commits,
+    };
+  } catch (err) {
+    console.warn("GitHub data fetch fallback:", err.message);
+    return fallback;
+  }
+}
+
+// 2. Live contribution calendar & streaks (includes private contributions shown on profile)
+async function fetchContributions() {
+  const fallback = {
+    totalContributions: 0,
+    currentStreak: 0,
+    bestStreak: 0,
+    days: [],
+  };
+
+  try {
+    const res = await fetch(`https://github.com/users/${USERNAME}/contributions`, {
+      headers: { "User-Agent": "saransh-readme-engine" },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) throw new Error(`Contributions HTTP ${res.status}`);
+    const html = await res.text();
+
+    const totalMatch = html.match(/([\d,]+)\s+contributions?\s+in\s+the\s+last\s+year/i);
+    const totalContributions = totalMatch
+      ? parseInt(totalMatch[1].replace(/,/g, ""), 10)
+      : 0;
+
+    const days = [];
+    const cellRegex = /<td[^>]*class="ContributionCalendar-day"[^>]*>/g;
+    let m;
+    while ((m = cellRegex.exec(html)) !== null) {
+      const tag = m[0];
+      const dateMatch = tag.match(/data-date="(\d{4}-\d{2}-\d{2})"/);
+      const levelMatch = tag.match(/data-level="([0-4])"/);
+      if (dateMatch && levelMatch) {
+        days.push({
+          date: dateMatch[1],
+          level: parseInt(levelMatch[1], 10),
+        });
+      }
+    }
+
+    days.sort((a, b) => a.date.localeCompare(b.date));
+
+    // Compute streaks
+    let bestStreak = 0;
+    let run = 0;
+    for (const d of days) {
+      if (d.level > 0) {
+        run += 1;
+        if (run > bestStreak) bestStreak = run;
+      } else {
+        run = 0;
+      }
+    }
+
+    // Current streak: allow today to be 0 if yesterday was active
+    let currentStreak = 0;
+    if (days.length > 0) {
+      let idx = days.length - 1;
+      if (days[idx].level === 0 && idx > 0 && days[idx - 1].level > 0) {
+        idx -= 1;
+      }
+      while (idx >= 0 && days[idx].level > 0) {
+        currentStreak += 1;
+        idx -= 1;
+      }
+    }
+
+    return { totalContributions, currentStreak, bestStreak, days };
+  } catch (err) {
+    console.warn("Contributions fetch fallback:", err.message);
+    return fallback;
+  }
+}
+
+// 3. Live Delhi Weather + AQI + IST Time
 async function fetchDelhiEnvironment() {
   const istNow = new Date(
     new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" })
   );
   const hour = istNow.getHours();
+  const minute = istNow.getMinutes();
   const timeStr = istNow.toLocaleTimeString("en-IN", {
     hour: "2-digit",
     minute: "2-digit",
@@ -134,10 +315,10 @@ async function fetchDelhiEnvironment() {
     (weatherCode >= 80 && weatherCode <= 99);
   const isSmog = !isRain && (aqi >= 150 || weatherCode === 45 || weatherCode === 48);
 
-  return { phase, temp, aqi, isRain, isSmog, timeStr };
+  return { phase, hour, minute, temp, aqi, isRain, isSmog, timeStr };
 }
 
-// 3. Live Service Health Pings
+// 4. Live Service Health Pings
 async function pingService(name, url) {
   const start = Date.now();
   try {
@@ -153,23 +334,26 @@ async function pingService(name, url) {
   }
 }
 
-// 4. Expanded 960x440 Lo-Fi Retro Room + Integrated Intro SVG
-function renderDeskSvg({ commits, env, services }) {
+const MONO_FONT = `'SF Mono', 'Fira Code', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace`;
+const SANS_FONT = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif`;
+
+// ==================== FRAME 0: PURE RETRO PIXEL STUDIO ROOM (960×360) ====================
+function renderDeskSvg({ commits, languages, env }) {
   const palettes = {
     night: {
-      skyTop: "#080d1a",
-      skyMid: "#131d36",
-      skyBot: "#1f2947",
-      celestial: "#f1f5f9",
+      skyTop: "#090f20",
+      skyMid: "#131d38",
+      skyBot: "#1f2a4a",
+      celestial: "#f8fafc",
       celestialGlow: "#93c5fd",
-      cityFar: "#141e33",
+      cityFar: "#141f36",
       cityMid: "#0f172a",
       cityNear: "#090f1d",
       winLight1: "#fde047",
       winLight2: "#fb923c",
     },
     golden: {
-      skyTop: "#1f1235",
+      skyTop: "#221238",
       skyMid: "#7c2d52",
       skyBot: "#f59e0b",
       celestial: "#fef08a",
@@ -195,89 +379,89 @@ function renderDeskSvg({ commits, env, services }) {
   };
 
   const p = palettes[env.phase];
-  const aqiColor =
-    env.aqi >= 300 ? "#ef4444" : env.aqi >= 150 ? "#f59e0b" : "#22c55e";
+  const aqiColor = env.aqi >= 300 ? "#ef4444" : env.aqi >= 150 ? "#f59e0b" : "#22c55e";
 
-  // Seamless commit loop
-  const rowHeight = 29;
-  const feed = [...commits, ...commits];
-  const feedRows = feed
+  // Subtle vertical wood-panel wallpaper stripes
+  const wallStripes = Array.from({ length: 20 }, (_, i) => {
+    const fill = i % 2 === 0 ? "#121b2e" : "#162138";
+    return `<rect x="${i * 48}" y="0" width="48" height="296" fill="${fill}"/>`;
+  }).join("");
+
+  // Hardwood floor plank seams
+  const floorSeams = Array.from({ length: 12 }, (_, i) => {
+    const x = 40 + i * 82;
+    return `<rect x="${x}" y="302" width="2" height="58" fill="#231712" opacity="0.55"/>`;
+  }).join("");
+
+  // Seamless scrolling commit lines
+  const rowHeight = 16;
+  const feedRows = [...commits, ...commits]
     .map((c, i) => {
       const y = i * rowHeight;
-      return `
-        <g transform="translate(0, ${y})">
-          <text x="0" y="10" class="term-prompt">$</text>
-          <text x="11" y="10" class="term-repo">${esc(c.repo)}</text>
-          <text x="140" y="10" class="term-sha">${esc(c.sha)}</text>
-          <text x="336" y="10" text-anchor="end" class="term-ago">${esc(c.ago)}</text>
-          <text x="0" y="23" class="term-msg">› ${esc(c.msg)}</text>
-        </g>`;
+      const maxMsg = Math.max(16, 40 - [...c.repo].length);
+      return `<g transform="translate(0, ${y})">
+        <text x="0" y="11" class="term-msg"><tspan class="term-repo">${esc(c.repo)}:</tspan> ${esc(truncate(c.msg, maxMsg))}</text>
+      </g>`;
     })
     .join("");
-
   const scrollDistance = commits.length * rowHeight;
+
+  // Dynamic language books on upper shelf (x=742..888, shelf top at y=152)
+  const shelfBooks = languages.slice(0, 6).map((lang, i) => {
+    const widths = [18, 16, 20, 16, 18, 16];
+    const heights = [46, 38, 50, 34, 42, 36];
+    const w = widths[i % widths.length];
+    const h = Math.max(28, Math.min(52, heights[i % heights.length] + Math.round(lang.count / 3)));
+    const x = 744 + i * 22;
+    const y = 152 - h;
+    return `
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${esc(lang.color)}"/>
+      <rect x="${x + 2}" y="${y}" width="3" height="${h}" fill="#ffffff" fill-opacity="0.24"/>
+      <rect x="${x + w - 3}" y="${y}" width="3" height="${h}" fill="#000000" fill-opacity="0.22"/>
+      <rect x="${x + 3}" y="${y + 8}" width="${w - 6}" height="3" fill="#0f172a" fill-opacity="0.35"/>
+      <rect x="${x + 3}" y="${y + h - 10}" width="${w - 6}" height="2" fill="#ffffff" fill-opacity="0.45"/>
+    `;
+  }).join("");
+
+  // Live analog clock hands (Delhi IST)
+  const cx = 814;
+  const cy = 78;
+  const hourAngle = (((env.hour % 12) + env.minute / 60) * 30 - 90) * (Math.PI / 180);
+  const minAngle = (env.minute * 6 - 90) * (Math.PI / 180);
+  const hx = (cx + Math.cos(hourAngle) * 12).toFixed(1);
+  const hy = (cy + Math.sin(hourAngle) * 12).toFixed(1);
+  const mx = (cx + Math.cos(minAngle) * 19).toFixed(1);
+  const my = (cy + Math.sin(minAngle) * 19).toFixed(1);
 
   const stars =
     env.phase === "night"
       ? [
-          [48, 138],
-          [74, 152],
-          [108, 136],
-          [144, 146],
-          [178, 140],
-          [238, 154],
-          [62, 168],
-          [160, 164],
-          [124, 158],
+          [66, 86],
+          [94, 102],
+          [124, 84],
+          [156, 98],
+          [194, 92],
+          [82, 120],
+          [142, 114],
+          [110, 130],
         ]
           .map(
             ([x, y], i) =>
-              `<rect x="${x}" y="${y}" width="2" height="2" fill="#f8fafc" class="twinkle" style="animation-delay:${i * 0.4}s"/>`
+              `<rect x="${x}" y="${y}" width="3" height="3" fill="#f8fafc" class="twinkle" style="animation-delay:${(i * 0.4).toFixed(1)}s"/>`
           )
           .join("")
       : "";
 
   const rainDrops = env.isRain
-    ? Array.from({ length: 18 }, (_, i) => {
-        const x = 42 + i * 12;
-        const delay = (i % 6) * 0.18;
-        return `<rect x="${x}" y="128" width="1.5" height="9" fill="#93c5fd" opacity="0.75" class="rain" style="animation-delay:${delay}s"/>`;
+    ? Array.from({ length: 14 }, (_, i) => {
+        const x = 60 + i * 12;
+        const delay = ((i % 5) * 0.2).toFixed(1);
+        return `<rect x="${x}" y="76" width="2" height="9" fill="#93c5fd" opacity="0.7" class="rain" style="animation-delay:${delay}s"/>`;
       }).join("")
     : "";
 
-  const serviceRows = services
-    .map((s, i) => {
-      const y = 196 + i * 24;
-      const dot = s.ok ? "#22c55e" : "#ef4444";
-      const label = s.ok ? `${s.code} · ${s.ms}ms` : "OFFLINE";
-      return `
-        <rect x="702" y="${y - 7}" width="5" height="5" fill="${dot}" class="pulse px"/>
-        <text x="713" y="${y - 2}" class="side-name">${esc(s.name)}</text>
-        <text x="898" y="${y - 2}" text-anchor="end" class="side-meta">${esc(label)}</text>
-      `;
-    })
-    .join("");
-
-  // 65% Mechanical keyboard keycap rows
-  const keyRow1 = Array.from({ length: 15 }, (_, i) => {
-    const fill = i === 0 ? "#f97316" : "#334155";
-    return `<rect x="${342 + i * 14.5}" y="368" width="11.5" height="6.5" rx="1" fill="${fill}"/>`;
-  }).join("");
-  const keyRow2 = Array.from({ length: 14 }, (_, i) => {
-    const fill = i === 13 ? "#38bdf8" : "#293548";
-    return `<rect x="${346 + i * 14.5}" y="377" width="11.5" height="6.5" rx="1" fill="${fill}"/>`;
-  }).join("");
-  const keyRow3 = Array.from({ length: 13 }, (_, i) => {
-    return `<rect x="${350 + i * 14.5}" y="386" width="11.5" height="6.5" rx="1" fill="#293548"/>`;
-  }).join("");
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Saransh Verma — Full-Stack &amp; AI Engineer live retro desk">
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-label="Saransh Verma — live retro pixel studio desk">
   <defs>
-    <linearGradient id="wallGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#111827"/>
-      <stop offset="100%" stop-color="#0b101b"/>
-    </linearGradient>
-
     <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="${p.skyTop}"/>
       <stop offset="55%" stop-color="${p.skyMid}"/>
@@ -289,21 +473,15 @@ function renderDeskSvg({ commits, env, services }) {
       <stop offset="100%" stop-color="#b45309" stop-opacity="0.34"/>
     </linearGradient>
 
-    <linearGradient id="accentLine" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="55%" stop-color="#818cf8" stop-opacity="0.6"/>
-      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
-    </linearGradient>
-
     <radialGradient id="monitorGlow" cx="50%" cy="50%" r="55%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
-      <stop offset="60%" stop-color="#6366f1" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#0b101b" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.18"/>
+      <stop offset="65%" stop-color="#6366f1" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#141e33" stop-opacity="0"/>
     </radialGradient>
 
-    <radialGradient id="lampCone" cx="35%" cy="12%" r="78%">
-      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.36"/>
-      <stop offset="55%" stop-color="#f59e0b" stop-opacity="0.1"/>
+    <radialGradient id="lampCone" cx="48%" cy="8%" r="82%">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#f59e0b" stop-opacity="0.08"/>
       <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
     </radialGradient>
 
@@ -313,365 +491,735 @@ function renderDeskSvg({ commits, env, services }) {
     </radialGradient>
 
     <pattern id="scanlines" width="4" height="4" patternUnits="userSpaceOnUse">
-      <rect width="4" height="2" fill="#000000" fill-opacity="0.14"/>
+      <rect width="4" height="2" fill="#000000" fill-opacity="0.16"/>
     </pattern>
 
+    <clipPath id="outerClip">
+      <rect width="960" height="360" rx="12"/>
+    </clipPath>
+
     <clipPath id="winClip">
-      <rect x="36" y="128" width="222" height="154"/>
+      <rect x="54" y="76" width="166" height="126"/>
     </clipPath>
 
     <clipPath id="termClip">
-      <rect x="306" y="162" width="346" height="146"/>
+      <rect x="348" y="106" width="264" height="96"/>
     </clipPath>
   </defs>
 
   <style>
     .px { shape-rendering: crispEdges; }
-    .intro-name { font: 800 24px -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif; fill: #f8fafc; letter-spacing: -0.4px; }
-    .intro-pill { font: 700 9.5px 'Fira Code', 'JetBrains Mono', monospace; fill: #7dd3fc; letter-spacing: 0.7px; }
-    .intro-sub { font: 500 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif; fill: #94a3b8; }
-    .intro-stack { font: 600 10.5px 'Fira Code', 'JetBrains Mono', monospace; fill: #64748b; }
-    .intro-hl { fill: #cbd5e1; }
-
-    .term-hdr { font: 700 10px 'Fira Code', 'JetBrains Mono', monospace; fill: #7dd3fc; }
-    .term-branch { font: 600 9px 'Fira Code', monospace; fill: #64748b; }
-    .term-prompt { font: 700 9.5px 'Fira Code', monospace; fill: #38bdf8; }
-    .term-repo { font: 700 9.5px 'Fira Code', monospace; fill: #4ade80; }
-    .term-sha { font: 600 9px 'Fira Code', monospace; fill: #fbbf24; }
-    .term-ago { font: 600 8.5px 'Fira Code', monospace; fill: #64748b; }
-    .term-msg { font: 500 9.5px 'Fira Code', monospace; fill: #e2e8f0; }
-
-    .hud { font: 700 9px 'Fira Code', monospace; fill: #e2e8f0; }
-    .side-hdr { font: 700 8.5px 'Fira Code', monospace; fill: #64748b; letter-spacing: 0.8px; }
-    .side-name { font: 700 9.5px 'Fira Code', monospace; fill: #e2e8f0; }
-    .side-meta { font: 600 8.5px 'Fira Code', monospace; fill: #94a3b8; }
-    .side-val { font: 700 10.5px 'Fira Code', monospace; fill: #f8fafc; }
+    .sign-text { font: 800 22px ${MONO_FONT}; fill: #141923; letter-spacing: 5px; }
+    .term-repo { font: 700 9.5px ${MONO_FONT}; fill: #4ade80; }
+    .term-msg { font: 500 9.5px ${MONO_FONT}; fill: #e2e8f0; }
+    .term-prompt { font: 700 9px ${MONO_FONT}; fill: #38bdf8; }
+    .hud { font: 700 8.5px ${MONO_FONT}; fill: #e2e8f0; }
 
     @keyframes scrollFeed {
       0% { transform: translateY(0px); }
       100% { transform: translateY(-${scrollDistance}px); }
     }
-    .feed { animation: scrollFeed ${Math.max(15, commits.length * 3.2)}s linear infinite; }
+    .feed { animation: scrollFeed ${Math.max(14, commits.length * 2.8)}s linear infinite; }
 
     @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
     .cursor { animation: blink 1s steps(1) infinite; }
 
     @keyframes catBlink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(0.1); } }
-    .cat-eye { transform-origin: 170px 330px; animation: catBlink 4.2s infinite; }
+    .cat-eye { transform-origin: 794px 306px; animation: catBlink 4.2s infinite; }
 
     @keyframes tailSway {
       0%, 100% { transform: rotate(0deg); }
-      50% { transform: rotate(10deg); }
+      50% { transform: rotate(12deg); }
     }
-    .cat-tail { transform-origin: 216px 340px; animation: tailSway 3s ease-in-out infinite; }
+    .cat-tail { transform-origin: 856px 318px; animation: tailSway 3s ease-in-out infinite; }
 
     @keyframes steamRise {
-      0% { transform: translateY(0px); opacity: 0.65; }
-      100% { transform: translateY(-16px); opacity: 0; }
+      0% { transform: translateY(0px); opacity: 0.7; }
+      100% { transform: translateY(-15px); opacity: 0; }
     }
-    .steam { animation: steamRise 2.6s ease-out infinite; }
+    .steam { animation: steamRise 2.4s ease-out infinite; }
 
     @keyframes rainFall {
       0% { transform: translate(0, 0); opacity: 0; }
       20% { opacity: 0.85; }
-      100% { transform: translate(-20px, 140px); opacity: 0; }
+      100% { transform: translate(-18px, 118px); opacity: 0; }
     }
     .rain { animation: rainFall 1.05s linear infinite; }
 
     @keyframes twinkle { 0%, 100% { opacity: 0.2; } 50% { opacity: 1; } }
     .twinkle { animation: twinkle 2.8s ease-in-out infinite; }
 
-    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
     .pulse { animation: pulse 2s ease-in-out infinite; }
   </style>
 
-  <!-- Outer GitHub-Dark Frame -->
-  <rect width="960" height="440" rx="14" fill="#0d1117" stroke="#1e293b" stroke-width="1"/>
+  <g clip-path="url(#outerClip)">
+    <!-- Cozy Striped Wall -->
+    <g class="px">${wallStripes}</g>
 
-  <!-- Room Wall Background + Subtle Architectural Seams -->
-  <rect x="12" y="12" width="936" height="336" rx="8" fill="url(#wallGrad)"/>
-  <g opacity="0.22" class="px">
-    <rect x="278" y="108" width="2" height="240" fill="#1e293b"/>
-    <rect x="676" y="108" width="2" height="240" fill="#1e293b"/>
-    <rect x="12" y="106" width="936" height="1" fill="#1e293b"/>
-  </g>
+    <!-- Warm Hardwood Floor & Baseboard -->
+    <g class="px">
+      <rect x="0" y="294" width="960" height="8" fill="#1b1410"/>
+      <rect x="0" y="294" width="960" height="2" fill="#2d2018"/>
+      <rect x="0" y="302" width="960" height="58" fill="#3a271f"/>
+      <rect x="0" y="302" width="960" height="4" fill="#4b3328"/>
+      <rect x="0" y="328" width="960" height="2" fill="#261913" opacity="0.6"/>
+      ${floorSeams}
+    </g>
 
-  <!-- ================= INTEGRATED WALL INTRO HEADER (TOP LEFT) ================= -->
-  <g>
-    <text x="32" y="48" class="intro-name">Saransh Verma</text>
-    <rect x="220" y="31" width="176" height="20" rx="10" fill="#0c4a6e" fill-opacity="0.45" stroke="#38bdf8" stroke-opacity="0.4" stroke-width="1"/>
-    <circle cx="233" cy="41" r="3" fill="#38bdf8" class="pulse"/>
-    <text x="242" y="44" class="intro-pill">FULL-STACK &amp; AI ENG</text>
+    <!-- Subtle Ambient Monitor Glow -->
+    <ellipse cx="480" cy="176" rx="220" ry="118" fill="url(#monitorGlow)"/>
 
-    <text x="32" y="70" class="intro-sub">B.Tech ICE @ NSUT '28  ·  VP, The Debugging Society  ·  I build things people actually use</text>
-    <text x="32" y="90" class="intro-stack">
-      <tspan class="intro-hl">Backend &amp; AI:</tspan> Node.js · PostgreSQL · Redis · GraphQL · TypeScript · LangChain &amp; RAG
-    </text>
-    <rect x="32" y="102" width="460" height="2" fill="url(#accentLine)"/>
-  </g>
+    <!-- ================= FRAMED NAMEPLATE (TOP CENTER) ================= -->
+    <g class="px">
+      <rect x="378" y="30" width="208" height="46" fill="#090d16" opacity="0.45"/>
+      <rect x="376" y="26" width="208" height="46" fill="#2a3242"/>
+      <rect x="380" y="30" width="200" height="38" fill="#141923"/>
+      <rect x="384" y="34" width="192" height="30" fill="#efe9dc"/>
+      <!-- Corner Pins -->
+      <rect x="387" y="37" width="3" height="3" fill="#94a3b8"/>
+      <rect x="570" y="37" width="3" height="3" fill="#94a3b8"/>
+      <rect x="387" y="58" width="3" height="3" fill="#94a3b8"/>
+      <rect x="570" y="58" width="3" height="3" fill="#94a3b8"/>
+      <text x="480" y="56.5" text-anchor="middle" class="sign-text">SARANSH</text>
+    </g>
 
-  <!-- ================= FLOATING WALL SHELF (TOP RIGHT) ================= -->
-  <g class="px">
-    <rect x="668" y="84" width="248" height="7" fill="#3b2f2f"/>
-    <rect x="668" y="84" width="248" height="2" fill="#524141"/>
-    <!-- Subtle Under-Shelf LED Glow -->
-    <rect x="674" y="91" width="236" height="2" fill="#38bdf8" opacity="0.25"/>
+    <!-- ================= LIVE DELHI WINDOW (LEFT WALL) ================= -->
+    <g class="px">
+      <rect x="46" y="68" width="182" height="142" fill="#0a0f1c" opacity="0.5"/>
+      <rect x="46" y="68" width="182" height="142" fill="#263147"/>
+      <rect x="50" y="72" width="174" height="134" fill="#131c2e"/>
+    </g>
+    <g clip-path="url(#winClip)" class="px">
+      <rect x="54" y="76" width="166" height="126" fill="url(#skyGrad)"/>
+      ${stars}
 
-    <!-- Pixel Books -->
-    <rect x="680" y="60" width="9" height="24" fill="#6366f1"/>
-    <rect x="690" y="64" width="8" height="20" fill="#e11d48"/>
-    <rect x="699" y="56" width="10" height="28" fill="#0ea5e9"/>
-    <rect x="710" y="66" width="8" height="18" fill="#f59e0b"/>
-    <rect x="720" y="62" width="9" height="22" fill="#10b981"/>
+      <!-- Moon / Sun -->
+      <circle cx="182" cy="100" r="24" fill="url(#moonGlow)"/>
+      ${
+        env.phase === "night"
+          ? `<rect x="174" y="88" width="12" height="3" fill="${p.celestial}"/>
+             <rect x="171" y="91" width="9" height="3" fill="${p.celestial}"/>
+             <rect x="171" y="94" width="6" height="9" fill="${p.celestial}"/>
+             <rect x="171" y="103" width="9" height="3" fill="${p.celestial}"/>
+             <rect x="174" y="106" width="12" height="3" fill="${p.celestial}"/>
+             <rect x="180" y="103" width="6" height="3" fill="${p.celestial}"/>
+             <rect x="180" y="91" width="6" height="3" fill="${p.celestial}"/>`
+          : `<rect x="172" y="90" width="18" height="18" fill="${p.celestial}"/>`
+      }
 
-    <!-- Mini Framed Pixel Art -->
-    <rect x="752" y="52" width="32" height="28" fill="#1e293b"/>
-    <rect x="756" y="56" width="24" height="20" fill="#0f172a"/>
-    <rect x="760" y="68" width="16" height="8" fill="#38bdf8" opacity="0.5"/>
-    <rect x="768" y="60" width="6" height="6" fill="#fde047"/>
+      <!-- Far Skyline + Radio Tower -->
+      <rect x="54" y="144" width="24" height="58" fill="${p.cityFar}"/>
+      <rect x="82" y="132" width="28" height="70" fill="${p.cityFar}"/>
+      <rect x="116" y="138" width="24" height="64" fill="${p.cityFar}"/>
+      <rect x="144" y="128" width="34" height="74" fill="${p.cityFar}"/>
+      <rect x="182" y="138" width="38" height="64" fill="${p.cityFar}"/>
+      <rect x="159" y="112" width="2" height="16" fill="${p.cityFar}"/>
+      <rect x="158" y="110" width="4" height="4" fill="#ef4444" class="pulse"/>
 
-    <!-- Mini Hackathon Trophy -->
-    <rect x="808" y="78" width="14" height="6" fill="#334155"/>
-    <rect x="813" y="74" width="4" height="4" fill="#fbbf24"/>
-    <rect x="809" y="64" width="12" height="10" fill="#facc15"/>
+      <!-- Mid & Near Skyline -->
+      <rect x="64" y="154" width="32" height="48" fill="${p.cityMid}"/>
+      <rect x="104" y="148" width="34" height="54" fill="${p.cityMid}"/>
+      <rect x="150" y="152" width="38" height="50" fill="${p.cityMid}"/>
+      <rect x="192" y="156" width="28" height="46" fill="${p.cityMid}"/>
+      <rect x="54" y="166" width="44" height="36" fill="${p.cityNear}"/>
+      <rect x="122" y="162" width="48" height="40" fill="${p.cityNear}"/>
+      <rect x="178" y="168" width="42" height="34" fill="${p.cityNear}"/>
 
-    <!-- Hanging Shelf Plant -->
-    <rect x="872" y="68" width="18" height="16" fill="#475569"/>
-    <rect x="874" y="61" width="14" height="7" fill="#16a34a"/>
-    <rect x="878" y="56" width="6" height="5" fill="#22c55e"/>
-    <rect x="886" y="84" width="4" height="16" fill="#15803d"/>
-    <rect x="890" y="94" width="4" height="14" fill="#22c55e"/>
-    <rect x="880" y="91" width="4" height="12" fill="#16a34a"/>
-    <rect x="886" y="106" width="4" height="10" fill="#15803d"/>
-  </g>
+      <!-- Warm Apartment Lights -->
+      <rect x="72" y="160" width="4" height="4" fill="${p.winLight1}"/>
+      <rect x="84" y="168" width="4" height="4" fill="${p.winLight2}"/>
+      <rect x="112" y="156" width="4" height="4" fill="${p.winLight1}"/>
+      <rect x="122" y="156" width="4" height="4" fill="${p.winLight2}"/>
+      <rect x="160" y="158" width="4" height="4" fill="${p.winLight1}"/>
+      <rect x="172" y="164" width="4" height="4" fill="${p.winLight2}"/>
+      <rect x="200" y="164" width="4" height="4" fill="${p.winLight1}"/>
 
-  <!-- Ambient Monitor Backlight Glow -->
-  <ellipse cx="480" cy="228" rx="250" ry="125" fill="url(#monitorGlow)"/>
+      ${env.isSmog ? `<rect x="54" y="122" width="166" height="80" fill="url(#smogGrad)"/>` : ""}
+      ${rainDrops}
 
-  <!-- Warm Desk Lamp Light Cone (cast onto wall & desk) -->
-  <polygon points="82,300 22,386 244,386 126,300" fill="url(#lampCone)"/>
+      <!-- Glass Reflection -->
+      <polygon points="54,76 98,76 54,148" fill="#ffffff" opacity="0.04"/>
 
-  <!-- ================= PANORAMIC WINDOW (LIVE DELHI SKYLINE) ================= -->
-  <rect x="28" y="120" width="238" height="170" rx="3" fill="#1e293b"/>
-  <rect x="32" y="124" width="230" height="162" fill="#0f172a" class="px"/>
+      <!-- Window Mullions -->
+      <rect x="135" y="76" width="4" height="126" fill="#263147"/>
+      <rect x="54" y="138" width="166" height="4" fill="#263147"/>
 
-  <g clip-path="url(#winClip)" class="px">
-    <rect x="36" y="128" width="222" height="154" fill="url(#skyGrad)"/>
-    ${stars}
+      <!-- Subtle Delhi Telemetry Pill -->
+      <rect x="54" y="182" width="166" height="20" fill="#070b14" fill-opacity="0.88"/>
+      <text x="61" y="195" class="hud">DEL ${esc(env.timeStr)} · ${env.temp}°C</text>
+      <rect x="165" y="189.5" width="5" height="5" fill="${aqiColor}"/>
+      <text x="173" y="195" class="hud">${env.aqi}</text>
+    </g>
+    <!-- Wooden Sill -->
+    <rect x="40" y="208" width="194" height="8" fill="#47332a" class="px"/>
+    <rect x="40" y="208" width="194" height="2" fill="#63483b" class="px"/>
 
-    <!-- Moon / Sun + Glow -->
-    <circle cx="216" cy="150" r="26" fill="url(#moonGlow)"/>
-    <rect x="208" y="142" width="16" height="16" fill="${p.celestial}"/>
-    ${env.phase === "night" ? `<rect x="214" y="142" width="10" height="10" fill="${p.skyTop}"/>` : ""}
+    <!-- ================= POTTED PIXEL PLANT (LEFT FLOOR) ================= -->
+    <g class="px">
+      <!-- Shadow -->
+      <ellipse cx="137" cy="322" rx="30" ry="6" fill="#18100c" opacity="0.5"/>
+      <!-- Stepped Pixel Leaves -->
+      <rect x="133" y="236" width="8" height="48" fill="#15803d"/>
+      <rect x="129" y="226" width="16" height="10" fill="#22c55e"/>
+      <rect x="108" y="242" width="25" height="10" fill="#16a34a"/>
+      <rect x="102" y="246" width="12" height="6" fill="#22c55e"/>
+      <rect x="141" y="248" width="26" height="10" fill="#22c55e"/>
+      <rect x="158" y="252" width="10" height="6" fill="#4ade80"/>
+      <rect x="112" y="262" width="21" height="9" fill="#22c55e"/>
+      <rect x="141" y="266" width="20" height="8" fill="#16a34a"/>
+      <!-- Terracotta Pot -->
+      <rect x="114" y="284" width="46" height="8" fill="#c26d35"/>
+      <rect x="114" y="284" width="46" height="2" fill="#da884d"/>
+      <rect x="118" y="292" width="38" height="28" fill="#9a4e24"/>
+      <rect x="120" y="292" width="8" height="28" fill="#b45d2c"/>
+      <rect x="148" y="292" width="8" height="28" fill="#7c3b18"/>
+    </g>
 
-    <!-- Far Skyline -->
-    <rect x="36" y="206" width="28" height="76" fill="${p.cityFar}"/>
-    <rect x="70" y="192" width="32" height="90" fill="${p.cityFar}"/>
-    <rect x="110" y="200" width="26" height="82" fill="${p.cityFar}"/>
-    <rect x="144" y="186" width="38" height="96" fill="${p.cityFar}"/>
-    <rect x="192" y="196" width="66" height="86" fill="${p.cityFar}"/>
+    <!-- Warm Lamp Light Cone -->
+    <polygon points="282,190 232,262 342,262 312,190" fill="url(#lampCone)"/>
 
-    <!-- Radio Tower + Blinking Aviation LED -->
-    <rect x="162" y="166" width="2" height="20" fill="${p.cityFar}"/>
-    <rect x="161" y="164" width="4" height="4" fill="#ef4444" class="pulse"/>
+    <!-- ================= CENTER WOODEN DESK ================= -->
+    <g class="px">
+      <!-- Legs -->
+      <rect x="262" y="262" width="18" height="62" fill="#3b281f"/>
+      <rect x="262" y="262" width="4" height="62" fill="#4e362a"/>
+      <rect x="678" y="262" width="18" height="62" fill="#3b281f"/>
+      <rect x="678" y="262" width="4" height="62" fill="#4e362a"/>
+      <!-- Under-desk cross beam shadow -->
+      <rect x="280" y="262" width="398" height="8" fill="#261812"/>
+      <!-- Tabletop -->
+      <rect x="246" y="246" width="468" height="16" fill="#6b4b38"/>
+      <rect x="246" y="246" width="468" height="3" fill="#856048"/>
+      <rect x="246" y="259" width="468" height="3" fill="#4a3326"/>
+    </g>
 
-    <!-- Mid Skyline -->
-    <rect x="44" y="218" width="36" height="64" fill="${p.cityMid}"/>
-    <rect x="88" y="210" width="42" height="72" fill="${p.cityMid}"/>
-    <rect x="138" y="222" width="34" height="60" fill="${p.cityMid}"/>
-    <rect x="180" y="212" width="44" height="70" fill="${p.cityMid}"/>
-    <rect x="228" y="220" width="30" height="62" fill="${p.cityMid}"/>
+    <!-- Desk Lamp (Left of Desk) -->
+    <g class="px">
+      <rect x="268" y="240" width="30" height="6" fill="#2f3a4f"/>
+      <rect x="279" y="210" width="6" height="30" fill="#475569"/>
+      <rect x="282" y="190" width="6" height="24" fill="#475569" transform="rotate(28 285 210)"/>
+      <polygon points="284,182 312,182 318,194 278,194" fill="#1e293b"/>
+      <rect x="286" y="194" width="24" height="3" fill="#fde047"/>
+    </g>
 
-    <!-- Foreground Silhouette -->
-    <rect x="36" y="240" width="48" height="42" fill="${p.cityNear}"/>
-    <rect x="104" y="234" width="54" height="48" fill="${p.cityNear}"/>
-    <rect x="174" y="238" width="84" height="44" fill="${p.cityNear}"/>
+    <!-- ================= MAIN RETRO TERMINAL MONITOR ================= -->
+    <g class="px">
+      <!-- Stand -->
+      <rect x="462" y="226" width="36" height="18" fill="#1f293b"/>
+      <rect x="434" y="240" width="92" height="6" fill="#334155"/>
+      <!-- Bezel -->
+      <rect x="330" y="92" width="300" height="136" fill="#1f293b"/>
+      <rect x="330" y="92" width="300" height="3" fill="#334155"/>
+      <!-- Screen -->
+      <rect x="340" y="100" width="280" height="120" fill="#070b12"/>
+      <!-- Power LED -->
+      <rect x="614" y="223" width="6" height="3" fill="#22c55e" class="pulse"/>
+    </g>
 
-    <!-- Warm Glowing Apartment Windows -->
-    <rect x="52" y="226" width="4" height="4" fill="${p.winLight1}"/>
-    <rect x="64" y="234" width="4" height="4" fill="${p.winLight2}"/>
-    <rect x="98" y="220" width="4" height="4" fill="${p.winLight1}"/>
-    <rect x="108" y="220" width="4" height="4" fill="${p.winLight1}"/>
-    <rect x="116" y="242" width="4" height="4" fill="${p.winLight2}"/>
-    <rect x="130" y="248" width="4" height="4" fill="${p.winLight1}"/>
-    <rect x="190" y="222" width="4" height="4" fill="${p.winLight2}"/>
-    <rect x="204" y="230" width="4" height="4" fill="${p.winLight1}"/>
-    <rect x="236" y="230" width="4" height="4" fill="${p.winLight1}"/>
-
-    ${env.isSmog ? `<rect x="36" y="172" width="222" height="110" fill="url(#smogGrad)"/>` : ""}
-    ${rainDrops}
-
-    <!-- Subtle Glass Reflection -->
-    <polygon points="36,128 90,128 36,216" fill="#ffffff" opacity="0.04"/>
-    <polygon points="108,128 128,128 36,272 36,244" fill="#ffffff" opacity="0.03"/>
-
-    <!-- Window Mullions -->
-    <rect x="145" y="128" width="4" height="154" fill="#1e293b"/>
-    <rect x="36" y="200" width="222" height="4" fill="#1e293b"/>
-
-    <!-- Integrated Delhi Telemetry HUD -->
-    <rect x="36" y="261" width="222" height="21" fill="#090d16" fill-opacity="0.86"/>
-    <text x="45" y="275" class="hud">DEL ${env.timeStr} IST · ${env.temp}°C</text>
-    <rect x="192" y="269" width="5" height="5" fill="${aqiColor}"/>
-    <text x="201" y="275" class="hud">AQI ${env.aqi}</text>
-  </g>
-
-  <!-- Windowsill + Tiny Succulent -->
-  <rect x="22" y="288" width="250" height="8" rx="1" fill="#334155"/>
-  <rect x="22" y="288" width="250" height="2" fill="#475569"/>
-  <g class="px">
-    <rect x="230" y="278" width="14" height="10" fill="#b45309"/>
-    <rect x="228" y="276" width="18" height="3" fill="#d97706"/>
-    <rect x="234" y="268" width="6" height="8" fill="#15803d"/>
-    <rect x="231" y="271" width="4" height="5" fill="#22c55e"/>
-    <rect x="239" y="270" width="4" height="6" fill="#22c55e"/>
-  </g>
-
-  <!-- ================= MAIN WIDE TERMINAL MONITOR ================= -->
-  <rect x="292" y="126" width="374" height="198" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
-  <rect x="300" y="134" width="358" height="176" rx="3" fill="#070b12"/>
-
-  <!-- Top Terminal Bar -->
-  <rect x="300" y="134" width="358" height="20" rx="3" fill="#111827"/>
-  <rect x="300" y="146" width="358" height="8" fill="#111827"/>
-  <circle cx="312" cy="144" r="3" fill="#ef4444"/>
-  <circle cx="322" cy="144" r="3" fill="#f59e0b"/>
-  <circle cx="332" cy="144" r="3" fill="#22c55e"/>
-  <text x="345" y="147" class="term-hdr">saransh@nsut:~/git-log</text>
-  <text x="648" y="147" text-anchor="end" class="term-branch">live · public</text>
-
-  <!-- Scrolling Real Commits -->
-  <g clip-path="url(#termClip)">
-    <g transform="translate(312, 168)">
-      <g class="feed">
-        ${feedRows}
+    <!-- Scrolling Real Commits -->
+    <g clip-path="url(#termClip)">
+      <g transform="translate(348, 108)">
+        <g class="feed">
+          ${feedRows}
+        </g>
       </g>
     </g>
-  </g>
 
-  <!-- Subtle CRT Scanlines -->
-  <rect x="300" y="154" width="358" height="156" fill="url(#scanlines)" pointer-events="none"/>
+    <!-- Subtle Bottom Prompt Inside Monitor -->
+    <rect x="340" y="202" width="280" height="18" fill="#0a101c"/>
+    <text x="348" y="214" class="term-prompt">$ git log --oneline</text>
+    <rect x="460" y="206" width="5" height="9" fill="#4ade80" class="cursor px"/>
 
-  <!-- Power LED & Stand -->
-  <rect x="644" y="315" width="8" height="3" rx="1" fill="#22c55e" class="pulse"/>
-  <rect x="464" y="324" width="30" height="24" fill="#1e293b" class="px"/>
-  <rect x="432" y="344" width="94" height="6" rx="2" fill="#334155"/>
+    <!-- CRT Scanlines -->
+    <rect x="340" y="100" width="280" height="120" fill="url(#scanlines)" pointer-events="none"/>
 
-  <!-- ================= SECONDARY OPS MONITOR ================= -->
-  <rect x="688" y="150" width="228" height="174" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
-  <rect x="694" y="156" width="216" height="158" rx="3" fill="#090e18"/>
-
-  <text x="702" y="173" class="side-hdr">SYSTEM HEALTH</text>
-  <rect x="702" y="179" width="198" height="1" fill="#1e293b"/>
-  ${serviceRows}
-
-  <rect x="702" y="234" width="198" height="1" fill="#1e293b"/>
-  <text x="702" y="250" class="side-hdr">SHIPPED REACH</text>
-  <text x="702" y="266" class="side-val">2,100+ active users</text>
-  <text x="702" y="279" class="side-meta">Attendr · DSABuddy</text>
-
-  <rect x="702" y="288" width="198" height="1" fill="#1e293b"/>
-  <text x="702" y="305" class="term-repo">● shipping</text>
-  <rect x="772" y="297" width="5" height="9" fill="#4ade80" class="cursor px"/>
-
-  <rect x="793" y="324" width="18" height="24" fill="#1e293b" class="px"/>
-  <rect x="772" y="344" width="60" height="6" rx="2" fill="#334155"/>
-
-  <!-- ================= FULL-WIDTH DESK SURFACE ================= -->
-  <rect x="12" y="348" width="936" height="14" fill="#3f302a" class="px"/>
-  <rect x="12" y="348" width="936" height="2" fill="#57443c" class="px"/>
-  <rect x="12" y="362" width="936" height="66" rx="6" fill="#211917"/>
-  <rect x="12" y="362" width="936" height="3" fill="#16100f" class="px"/>
-
-  <!-- Desk Mat -->
-  <rect x="316" y="358" width="326" height="52" rx="5" fill="#141923" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- 65% Mechanical Keyboard -->
-  <rect x="334" y="363" width="234" height="40" rx="4" fill="#1e293b"/>
-  ${keyRow1}
-  ${keyRow2}
-  ${keyRow3}
-  <rect x="346" y="394" width="26" height="6" rx="1" fill="#293548"/>
-  <rect x="376" y="394" width="112" height="6" rx="1" fill="#334155"/>
-  <rect x="492" y="394" width="58" height="6" rx="1" fill="#293548"/>
-
-  <!-- Wireless Mouse -->
-  <rect x="594" y="369" width="24" height="28" rx="9" fill="#1e293b" stroke="#334155" stroke-width="1"/>
-  <rect x="605" y="374" width="2" height="7" rx="1" fill="#38bdf8"/>
-
-  <!-- ================= ARTICULATED DESK LAMP (LEFT) ================= -->
-  <g class="px">
-    <rect x="52" y="346" width="34" height="6" fill="#334155"/>
-    <rect x="65" y="320" width="4" height="26" fill="#475569"/>
-    <rect x="67" y="302" width="4" height="22" fill="#475569" transform="rotate(24 69 320)"/>
-    <polygon points="75,292 103,292 111,304 69,304" fill="#1e293b"/>
-    <rect x="77" y="304" width="26" height="3" fill="#fde047"/>
-  </g>
-
-  <!-- ================= COZY PIXEL CAT (UNDER WARM LAMP) ================= -->
-  <g class="px">
-    <g class="cat-tail">
-      <rect x="212" y="332" width="6" height="16" fill="#f97316"/>
-      <rect x="216" y="328" width="6" height="6" fill="#fb923c"/>
+    <!-- Keyboard on Desk -->
+    <g class="px">
+      <rect x="410" y="242" width="110" height="4" fill="#334155"/>
+      <rect x="416" y="241" width="98" height="2" fill="#475569"/>
+      <rect x="536" y="243" width="16" height="3" fill="#334155"/>
     </g>
-    <rect x="168" y="334" width="46" height="18" fill="#f97316"/>
-    <rect x="178" y="334" width="8" height="6" fill="#c2410c"/>
-    <rect x="192" y="334" width="8" height="6" fill="#c2410c"/>
-    <rect x="204" y="338" width="6" height="6" fill="#c2410c"/>
-    <rect x="156" y="324" width="22" height="18" fill="#f97316"/>
-    <rect x="156" y="318" width="6" height="6" fill="#f97316"/>
-    <rect x="158" y="320" width="2" height="4" fill="#fda4af"/>
-    <rect x="172" y="318" width="6" height="6" fill="#f97316"/>
-    <rect x="174" y="320" width="2" height="4" fill="#fda4af"/>
-    <g class="cat-eye">
-      <rect x="160" y="330" width="3" height="3" fill="#0f172a"/>
-      <rect x="171" y="330" width="3" height="3" fill="#0f172a"/>
+
+    <!-- Steaming Ceramic Mug (Right of Desk) -->
+    <g class="px">
+      <rect x="646" y="224" width="22" height="22" fill="#e7e5e4"/>
+      <rect x="646" y="224" width="22" height="4" fill="#cbd5e1"/>
+      <rect x="668" y="229" width="7" height="11" fill="none" stroke="#e7e5e4" stroke-width="3"/>
+      <rect x="651" y="213" width="3" height="6" fill="#cbd5e1" class="steam"/>
+      <rect x="657" y="208" width="3" height="7" fill="#cbd5e1" class="steam" style="animation-delay:0.8s"/>
+      <rect x="663" y="214" width="3" height="5" fill="#cbd5e1" class="steam" style="animation-delay:1.5s"/>
     </g>
-    <rect x="166" y="334" width="3" height="2" fill="#fda4af"/>
-    <rect x="160" y="348" width="8" height="4" fill="#ffedd5"/>
-    <rect x="172" y="348" width="8" height="4" fill="#ffedd5"/>
+
+    <!-- Office Chair Backrest (tucked neatly below monitor so text stays unobstructed) -->
+    <g class="px">
+      <rect x="476" y="302" width="8" height="26" fill="#1e293b"/>
+      <rect x="448" y="326" width="64" height="6" fill="#1e293b"/>
+      <rect x="438" y="294" width="84" height="10" fill="#253147"/>
+      <rect x="446" y="236" width="68" height="58" fill="#1a2438"/>
+      <rect x="446" y="236" width="68" height="3" fill="#2e3e5c"/>
+      <rect x="452" y="244" width="56" height="44" fill="#141c2c"/>
+    </g>
+
+    <!-- ================= LIVE IST ANALOG CLOCK (TOP RIGHT) ================= -->
+    <g>
+      <circle cx="${cx}" cy="${cy + 3}" r="31" fill="#090d16" opacity="0.4"/>
+      <circle cx="${cx}" cy="${cy}" r="31" fill="#2a3242"/>
+      <circle cx="${cx}" cy="${cy}" r="26" fill="#efe9dc"/>
+      <!-- 12 / 3 / 6 / 9 ticks -->
+      <rect x="${cx - 1.5}" y="${cy - 23}" width="3" height="6" fill="#141923"/>
+      <rect x="${cx - 1.5}" y="${cy + 17}" width="3" height="6" fill="#141923"/>
+      <rect x="${cx - 23}" y="${cy - 1.5}" width="6" height="3" fill="#141923"/>
+      <rect x="${cx + 17}" y="${cy - 1.5}" width="6" height="3" fill="#141923"/>
+      <!-- Live IST Hands -->
+      <line x1="${cx}" y1="${cy}" x2="${hx}" y2="${hy}" stroke="#141923" stroke-width="3.2" stroke-linecap="square"/>
+      <line x1="${cx}" y1="${cy}" x2="${mx}" y2="${my}" stroke="#334155" stroke-width="2" stroke-linecap="square"/>
+      <circle cx="${cx}" cy="${cy}" r="3" fill="#ef4444"/>
+    </g>
+
+    <!-- ================= FLOATING SHELVES (LANGUAGE BOOKS) ================= -->
+    <g class="px">
+      <!-- Upper Shelf (dynamic language books) -->
+      <rect x="734" y="152" width="160" height="8" fill="#5e4232"/>
+      <rect x="734" y="152" width="160" height="2" fill="#7a5743"/>
+      <rect x="748" y="160" width="8" height="8" fill="#3a281f"/>
+      <rect x="872" y="160" width="8" height="8" fill="#3a281f"/>
+      ${shelfBooks}
+
+      <!-- Lower Shelf (trophy + mini pixel art + trailing plant) -->
+      <rect x="734" y="216" width="160" height="8" fill="#5e4232"/>
+      <rect x="734" y="216" width="160" height="2" fill="#7a5743"/>
+      <rect x="748" y="224" width="8" height="8" fill="#3a281f"/>
+      <rect x="872" y="224" width="8" height="8" fill="#3a281f"/>
+
+      <!-- Hackathon Trophy -->
+      <rect x="756" y="208" width="18" height="8" fill="#334155"/>
+      <rect x="762" y="202" width="6" height="6" fill="#eab308"/>
+      <rect x="757" y="188" width="16" height="14" fill="#facc15"/>
+      <rect x="753" y="191" width="4" height="6" fill="#eab308"/>
+      <rect x="773" y="191" width="4" height="6" fill="#eab308"/>
+
+      <!-- Mini Framed Sunset Pixel Art -->
+      <rect x="794" y="184" width="38" height="32" fill="#1e293b"/>
+      <rect x="798" y="188" width="30" height="24" fill="#0f172a"/>
+      <rect x="798" y="202" width="30" height="10" fill="#38bdf8" opacity="0.55"/>
+      <rect x="808" y="193" width="8" height="8" fill="#fde047"/>
+
+      <!-- Trailing Mini Succulent -->
+      <rect x="854" y="200" width="22" height="16" fill="#475569"/>
+      <rect x="856" y="192" width="18" height="8" fill="#16a34a"/>
+      <rect x="860" y="186" width="8" height="6" fill="#22c55e"/>
+      <rect x="868" y="216" width="5" height="14" fill="#15803d"/>
+      <rect x="873" y="226" width="5" height="12" fill="#22c55e"/>
+      <rect x="862" y="222" width="5" height="10" fill="#16a34a"/>
+    </g>
+
+    <!-- ================= SLEEPING ORANGE PIXEL CAT (RIGHT FLOOR) ================= -->
+    <g class="px">
+      <ellipse cx="816" cy="326" rx="44" ry="5" fill="#18100c" opacity="0.5"/>
+      <g class="cat-tail">
+        <rect x="852" y="308" width="10" height="18" fill="#e68a3e"/>
+        <rect x="860" y="302" width="8" height="8" fill="#f5a25b"/>
+      </g>
+      <!-- Body -->
+      <rect x="796" y="308" width="58" height="18" fill="#e68a3e"/>
+      <rect x="808" y="308" width="10" height="7" fill="#c26323"/>
+      <rect x="826" y="308" width="10" height="7" fill="#c26323"/>
+      <rect x="842" y="313" width="8" height="7" fill="#c26323"/>
+      <!-- Head -->
+      <rect x="774" y="298" width="28" height="22" fill="#e68a3e"/>
+      <rect x="774" y="290" width="8" height="8" fill="#e68a3e"/>
+      <rect x="776" y="292" width="4" height="5" fill="#fda4af"/>
+      <rect x="794" y="290" width="8" height="8" fill="#e68a3e"/>
+      <rect x="796" y="292" width="4" height="5" fill="#fda4af"/>
+      <g class="cat-eye">
+        <rect x="780" y="306" width="4" height="4" fill="#141923"/>
+        <rect x="794" y="306" width="4" height="4" fill="#141923"/>
+      </g>
+      <rect x="788" y="311" width="4" height="3" fill="#fda4af"/>
+      <!-- Paws -->
+      <rect x="778" y="320" width="12" height="6" fill="#ffedd5"/>
+      <rect x="796" y="320" width="12" height="6" fill="#ffedd5"/>
+    </g>
   </g>
 
-  <!-- ================= CERAMIC MUG + STEAM ================= -->
+  <!-- Crisp Outer Border -->
+  <rect x="0.5" y="0.5" width="959" height="359" rx="12" fill="none" stroke="#1e293b" stroke-width="1"/>
+</svg>`;
+}
+
+// ==================== FRAME 1: > ABOUT + STATS STRIP (960×268) ====================
+function renderAboutSvg({ gh, contribs, env }) {
+  // Crisp retro monochrome + accent pixel developer portrait (16×16 centered cleanly)
+  const avatarGrid = [
+    "...HHHHHHHHHH...",
+    "..HHHHHHHHHHHH..",
+    ".HHKKKKKKKKKKHH.",
+    ".HHKSSSSSSSSKHH.",
+    ".HKSGGGGGGGGSKH.",
+    ".HKSG.GSGG.GSKH.",
+    ".HKSGGGGGGGGSKH.",
+    "..KSSSSSSSSSSK..",
+    "..KSSSSMMSSSSK..",
+    "...KSSSSSSSSK...",
+    "....KKDDDDKK....",
+    "..HHDDDDDDDDHH..",
+    ".HHDDSSDDSSDDHH.",
+    ".HHDDDDDDDDDDHH.",
+    ".HHDD..DD..DDHH.",
+    ".HHDD..DD..DDHH.",
+  ];
+  const colorMap = {
+    H: "#1e293b",
+    K: "#334155",
+    S: "#f8fafc",
+    G: "#0f172a",
+    M: "#64748b",
+    D: "#334155",
+  };
+  const cell = 6;
+  const pixelAvatar = avatarGrid
+    .map((row, r) =>
+      [...row]
+        .map((ch, c) =>
+          colorMap[ch]
+            ? `<rect x="${c * cell}" y="${r * cell}" width="${cell}" height="${cell}" fill="${colorMap[ch]}"/>`
+            : ""
+        )
+        .join("")
+    )
+    .join("");
+
+  const stats = [
+    { value: formatCount(contribs.totalContributions), label: "CONTRIBUTIONS" },
+    { value: formatCount(gh.totalPRs), label: "PULL REQS" },
+    { value: formatCount(gh.publicRepos), label: "REPOSITORIES" },
+    { value: `${contribs.bestStreak}D`, label: "BEST STREAK" },
+  ];
+
+  const statCols = stats
+    .map((s, i) => {
+      const cx = 120 + i * 240;
+      const divider =
+        i > 0 ? `<rect x="${i * 240}" y="206" width="1" height="46" fill="#1e293b"/>` : "";
+      return `
+        ${divider}
+        <text x="${cx}" y="230" text-anchor="middle" class="stat-val">${esc(s.value)}</text>
+        <text x="${cx}" y="248" text-anchor="middle" class="stat-lbl">${esc(s.label)}</text>
+      `;
+    })
+    .join("");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 268" width="960" height="268" role="img" aria-label="About Saransh Verma and live GitHub stats">
+  <style>
+    .eyebrow { font: 700 13px ${MONO_FONT}; fill: #4ade80; letter-spacing: 1.5px; }
+    .eyebrow-dim { font: 600 10.5px ${MONO_FONT}; fill: #64748b; letter-spacing: 0.6px; }
+    .name { font: 800 30px ${SANS_FONT}; fill: #f8fafc; letter-spacing: -0.5px; }
+    .role { font: 600 14px ${SANS_FONT}; fill: #cbd5e1; }
+    .bio { font: 400 13px ${SANS_FONT}; fill: #94a3b8; }
+    .meta { font: 500 11px ${MONO_FONT}; fill: #64748b; }
+    .stat-val { font: 800 28px ${MONO_FONT}; fill: #f8fafc; letter-spacing: 0.5px; }
+    .stat-lbl { font: 600 10.5px ${MONO_FONT}; fill: #64748b; letter-spacing: 1.6px; }
+    .px { shape-rendering: crispEdges; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="0.5" y="0.5" width="959" height="267" rx="12" fill="#0d1117" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Eyebrow -->
+  <text x="32" y="34" class="eyebrow">&gt; ABOUT</text>
+  <text x="928" y="33" text-anchor="end" class="eyebrow-dim">NEW DELHI · ${esc(env.timeStr)} IST</text>
+
+  <!-- Intro Copy -->
+  <text x="32" y="76" class="name">Saransh Verma</text>
+  <text x="32" y="102" class="role">Full-Stack &amp; AI Engineer · B.Tech ICE @ NSUT &apos;28 · VP, The Debugging Society</text>
+  <text x="32" y="128" class="bio">Building shipped apps &amp; AI systems people actually use — Attendr (1,250+ students) &amp; DSABuddy (1,000+ users).</text>
+  <text x="32" y="148" class="bio">Stack: Node.js · PostgreSQL · Redis · GraphQL · TypeScript · LangChain &amp; RAG</text>
+  <text x="32" y="176" class="meta">India · ${esc(gh.followers)} followers · ${esc(gh.publicRepos)} repos · ${esc(gh.totalStars)} stars · SIH &apos;25 · Adobe Express Finalist</text>
+
+  <!-- Framed Pixel Portrait (Right) -->
   <g class="px">
-    <rect x="664" y="332" width="20" height="20" fill="#e2e8f0"/>
-    <rect x="664" y="332" width="20" height="3" fill="#94a3b8"/>
-    <rect x="684" y="336" width="6" height="10" fill="none" stroke="#e2e8f0" stroke-width="2.5"/>
-    <rect x="669" y="322" width="2.5" height="6" fill="#cbd5e1" class="steam"/>
-    <rect x="675" y="318" width="2.5" height="6" fill="#cbd5e1" class="steam" style="animation-delay:0.8s"/>
-    <rect x="680" y="323" width="2.5" height="5" fill="#cbd5e1" class="steam" style="animation-delay:1.5s"/>
+    <rect x="794" y="46" width="132" height="132" fill="#efe9dc"/>
+    <rect x="798" y="50" width="124" height="124" fill="#141923"/>
+    <rect x="802" y="54" width="116" height="116" fill="#e2e8f0"/>
+    <g transform="translate(812, 64)">
+      ${pixelAvatar}
+    </g>
+    <!-- Crisp inner frame -->
+    <rect x="802" y="54" width="116" height="116" fill="none" stroke="#94a3b8" stroke-width="2"/>
   </g>
 
-  <!-- ================= MINI DESK STUDIO SPEAKER (RIGHT) ================= -->
+  <!-- Divider + 4-Column Stats Bar -->
+  <rect x="0" y="194" width="960" height="1" fill="#1e293b"/>
+  ${statCols}
+</svg>`;
+}
+
+// ==================== FRAME 2: > PROJECTS (960×294) ====================
+function renderProjectsSvg({ attendr, dsabuddy }) {
+  const cards = [
+    {
+      x: 28,
+      y: 52,
+      name: "Attendr",
+      line1: "Student app for NSUT: attendance, timetables,",
+      line2: "academic calendar & notices hosted on AWS.",
+      leftTag: "1,250+ users",
+      leftDot: "#38bdf8",
+      rightTag: attendr.ok ? `attendr.dev · ${attendr.code} · ${attendr.ms}ms` : "attendr.dev · offline",
+      rightColor: attendr.ok ? "#4ade80" : "#ef4444",
+      tileBg: "#17253a",
+      tileBorder: "#38bdf8",
+      icon: `
+        <rect x="10" y="12" width="36" height="34" fill="#38bdf8"/>
+        <rect x="14" y="20" width="28" height="22" fill="#0f172a"/>
+        <rect x="16" y="7" width="6" height="8" fill="#7dd3fc"/>
+        <rect x="34" y="7" width="6" height="8" fill="#7dd3fc"/>
+        <rect x="18" y="24" width="6" height="6" fill="#fde047"/>
+        <rect x="27" y="24" width="6" height="6" fill="#38bdf8"/>
+        <rect x="36" y="24" width="4" height="6" fill="#475569"/>
+        <rect x="18" y="33" width="6" height="6" fill="#4ade80"/>
+        <rect x="27" y="33" width="13" height="6" fill="#475569"/>
+      `,
+    },
+    {
+      x: 488,
+      y: 52,
+      name: "DSABuddy",
+      line1: "CP platform with GraphQL scoring, PostgreSQL",
+      line2: "& Redis sorted-set live leaderboard rankings.",
+      leftTag: "1,000+ users",
+      leftDot: "#818cf8",
+      rightTag: dsabuddy.ok ? `dsabuddy.com · ${dsabuddy.code} · ${dsabuddy.ms}ms` : "dsabuddy.com · offline",
+      rightColor: dsabuddy.ok ? "#4ade80" : "#ef4444",
+      tileBg: "#1a1f3d",
+      tileBorder: "#818cf8",
+      icon: `
+        <rect x="12" y="30" width="9" height="16" fill="#6366f1"/>
+        <rect x="24" y="16" width="9" height="30" fill="#fde047"/>
+        <rect x="36" y="24" width="9" height="22" fill="#38bdf8"/>
+        <rect x="25" y="10" width="7" height="5" fill="#facc15"/>
+        <rect x="8" y="46" width="40" height="3" fill="#334155"/>
+      `,
+    },
+    {
+      x: 28,
+      y: 156,
+      name: "Wajah",
+      line1: "AI agent for Delhi pollution hotspots: detects",
+      line2: "spikes, explains causes & verifies each fix.",
+      leftTag: "AWS · Hackathon",
+      leftDot: "#f59e0b",
+      rightTag: "TypeScript",
+      rightDot: "#3178c6",
+      rightColor: "#94a3b8",
+      tileBg: "#261f14",
+      tileBorder: "#f59e0b",
+      icon: `
+        <rect x="12" y="18" width="22" height="5" fill="#fbbf24"/>
+        <rect x="36" y="18" width="8" height="5" fill="#f59e0b"/>
+        <rect x="16" y="27" width="28" height="5" fill="#f59e0b"/>
+        <rect x="10" y="36" width="16" height="5" fill="#4ade80"/>
+        <rect x="28" y="36" width="16" height="5" fill="#22c55e"/>
+        <rect x="22" y="10" width="5" height="5" fill="#ef4444"/>
+      `,
+    },
+    {
+      x: 488,
+      y: 156,
+      name: "PrepStack",
+      line1: "Turns PDF, DOCX & images into question papers",
+      line2: "and answer keys using Gemini, BullMQ & Socket.io.",
+      leftTag: "BullMQ · Gemini",
+      leftDot: "#a78bfa",
+      rightTag: "TypeScript",
+      rightDot: "#3178c6",
+      rightColor: "#94a3b8",
+      tileBg: "#1e1a36",
+      tileBorder: "#a78bfa",
+      icon: `
+        <rect x="13" y="10" width="26" height="36" fill="#e2e8f0"/>
+        <rect x="17" y="16" width="18" height="3" fill="#475569"/>
+        <rect x="17" y="22" width="14" height="3" fill="#64748b"/>
+        <rect x="17" y="28" width="18" height="3" fill="#64748b"/>
+        <rect x="17" y="34" width="11" height="3" fill="#64748b"/>
+        <rect x="34" y="30" width="12" height="12" fill="#a78bfa"/>
+        <rect x="38" y="26" width="4" height="20" fill="#c4b5fd"/>
+        <rect x="30" y="34" width="20" height="4" fill="#c4b5fd"/>
+      `,
+    },
+  ];
+
+  const cardMarkup = cards
+    .map(
+      (c) => `
+    <g>
+      <rect x="${c.x}" y="${c.y}" width="444" height="90" rx="8" fill="#111827" stroke="#1e293b" stroke-width="1"/>
+      <!-- Pixel Icon Tile -->
+      <g class="px" transform="translate(${c.x + 14}, ${c.y + 17})">
+        <rect width="56" height="56" rx="6" fill="${c.tileBg}" stroke="${c.tileBorder}" stroke-opacity="0.45" stroke-width="1"/>
+        ${c.icon}
+      </g>
+      <!-- Copy -->
+      <text x="${c.x + 84}" y="${c.y + 26}" class="card-title">${esc(c.name)}</text>
+      <text x="${c.x + 84}" y="${c.y + 44}" class="card-desc">${esc(c.line1)}</text>
+      <text x="${c.x + 84}" y="${c.y + 59}" class="card-desc">${esc(c.line2)}</text>
+      <!-- Meta Row -->
+      <rect x="${c.x + 84}" y="${c.y + 70}" width="6" height="6" rx="1" fill="${c.leftDot}" class="px"/>
+      <text x="${c.x + 95}" y="${c.y + 76.5}" class="card-meta">${esc(c.leftTag)}</text>
+      ${
+        c.rightDot
+          ? `<rect x="${c.x + 361}" y="${c.y + 70}" width="7" height="7" rx="1" fill="${c.rightDot}" class="px"/>`
+          : ""
+      }
+      <text x="${c.x + 428}" y="${c.y + 76.5}" text-anchor="end" font-family="${MONO_FONT}" font-size="9.5" font-weight="600" fill="${c.rightColor}">${esc(c.rightTag)}</text>
+    </g>`
+    )
+    .join("");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 294" width="960" height="294" role="img" aria-label="Featured projects: Attendr, DSABuddy, Wajah, PrepStack, Epsilon, SafenGo">
+  <style>
+    .eyebrow { font: 700 13px ${MONO_FONT}; fill: #4ade80; letter-spacing: 1.5px; }
+    .eyebrow-dim { font: 600 10.5px ${MONO_FONT}; fill: #64748b; letter-spacing: 0.6px; }
+    .card-title { font: 700 14.5px ${SANS_FONT}; fill: #f8fafc; }
+    .card-desc { font: 400 11px ${SANS_FONT}; fill: #94a3b8; }
+    .card-meta { font: 600 10px ${MONO_FONT}; fill: #cbd5e1; }
+    .footer-dim { font: 500 11px ${MONO_FONT}; fill: #64748b; }
+    .footer-hi { font: 700 11px ${MONO_FONT}; fill: #cbd5e1; }
+    .px { shape-rendering: crispEdges; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="0.5" y="0.5" width="959" height="293" rx="12" fill="#0d1117" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Eyebrow -->
+  <text x="32" y="34" class="eyebrow">&gt; PROJECTS</text>
+  <text x="928" y="33" text-anchor="end" class="eyebrow-dim">SHIPPED &amp; LIVE</text>
+
+  ${cardMarkup}
+
+  <!-- Subtle Additional Shipped Highlights -->
+  <rect x="28" y="258" width="904" height="1" fill="#1e293b"/>
+  <text x="32" y="278" class="footer-dim">Also shipped:  <tspan class="footer-hi">Epsilon</tspan> (Adobe Express Add-on Grand Finalist)  ·  <tspan class="footer-hi">SafenGo</tspan> (Smart India Hackathon 2025 Semifinalist)</text>
+</svg>`;
+}
+
+// ==================== FRAME 3: > ACTIVITY HEATMAP + STREAKS (960×214) ====================
+function renderActivitySvg({ contribs }) {
+  const palette = ["#141d2e", "#0e4429", "#006d32", "#26a641", "#39d353"];
+  const WEEKS_TO_SHOW = 36;
+  const CELL = 14;
+  const GAP = 4;
+  const PITCH = CELL + GAP;
+
+  // Group days into Sunday-start weeks
+  const weeks = [];
+  let currentWeek = new Array(7).fill(null);
+  for (const d of contribs.days) {
+    const dow = new Date(`${d.date}T00:00:00Z`).getUTCDay();
+    if (dow === 0 && currentWeek.some((x) => x !== null)) {
+      weeks.push(currentWeek);
+      currentWeek = new Array(7).fill(null);
+    }
+    currentWeek[dow] = d;
+  }
+  if (currentWeek.some((x) => x !== null)) weeks.push(currentWeek);
+
+  const visibleWeeks = weeks.slice(-WEEKS_TO_SHOW);
+  // Pad left if fewer than 36 weeks available (e.g. offline fallback)
+  while (visibleWeeks.length < WEEKS_TO_SHOW) {
+    visibleWeeks.unshift(new Array(7).fill({ level: 0 }));
+  }
+
+  const gridCells = visibleWeeks
+    .map((week, col) =>
+      week
+        .map((day, row) => {
+          if (!day) return "";
+          const x = 32 + col * PITCH;
+          const y = 54 + row * PITCH;
+          const fill = palette[Math.min(4, Math.max(0, day.level || 0))];
+          return `<rect x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="2" fill="${fill}"/>`;
+        })
+        .join("")
+    )
+    .join("");
+
+  const legend = palette
+    .map(
+      (fill, i) =>
+        `<rect x="${580 + i * 14}" y="189" width="10" height="10" rx="1.5" fill="${fill}"/>`
+    )
+    .join("");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 214" width="960" height="214" role="img" aria-label="GitHub contribution activity heatmap and streaks">
+  <style>
+    .eyebrow { font: 700 13px ${MONO_FONT}; fill: #4ade80; letter-spacing: 1.5px; }
+    .eyebrow-dim { font: 600 10.5px ${MONO_FONT}; fill: #64748b; letter-spacing: 0.6px; }
+    .legend { font: 500 9.5px ${MONO_FONT}; fill: #64748b; }
+    .m-lbl { font: 600 10px ${MONO_FONT}; fill: #64748b; letter-spacing: 1.4px; }
+    .m-val { font: 800 22px ${MONO_FONT}; fill: #f8fafc; }
+    .m-val-hi { font: 800 24px ${MONO_FONT}; fill: #4ade80; }
+    .px { shape-rendering: crispEdges; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="0.5" y="0.5" width="959" height="213" rx="12" fill="#0d1117" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Eyebrow -->
+  <text x="32" y="34" class="eyebrow">&gt; ACTIVITY</text>
+  <text x="928" y="33" text-anchor="end" class="eyebrow-dim">LAST 36 WEEKS · LIVE</text>
+
+  <!-- Pixel Contribution Grid -->
   <g class="px">
-    <rect x="886" y="326" width="30" height="26" rx="2" fill="#1e293b"/>
-    <rect x="890" y="330" width="22" height="18" fill="#0f172a"/>
-    <circle cx="901" cy="340" r="6" fill="#334155" stroke="#475569" stroke-width="1"/>
-    <circle cx="901" cy="340" r="2" fill="#fbbf24"/>
-    <rect x="899" y="331" width="4" height="2" fill="#38bdf8"/>
+    ${gridCells}
   </g>
+
+  <!-- Legend -->
+  <text x="572" y="197.5" text-anchor="end" class="legend">Less</text>
+  <g class="px">${legend}</g>
+  <text x="676" y="197.5" text-anchor="end" class="legend">More</text>
+
+  <!-- Vertical Divider -->
+  <rect x="716" y="54" width="1" height="124" fill="#1e293b"/>
+
+  <!-- Stacked Streak Metrics -->
+  <text x="748" y="68" class="m-lbl">CURRENT STREAK</text>
+  <text x="748" y="92" class="m-val">${esc(contribs.currentStreak)} days</text>
+
+  <text x="748" y="118" class="m-lbl">BEST STREAK</text>
+  <text x="748" y="142" class="m-val">${esc(contribs.bestStreak)} days</text>
+
+  <text x="748" y="168" class="m-lbl">THIS YEAR</text>
+  <text x="748" y="194" class="m-val-hi">${esc(formatCount(contribs.totalContributions))}</text>
 </svg>`;
 }
 
 async function main() {
-  const [commits, env, attendr, dsabuddy] = await Promise.all([
-    fetchRecentCommits(),
+  const [gh, contribs, env, attendr, dsabuddy] = await Promise.all([
+    fetchGitHubData(),
+    fetchContributions(),
     fetchDelhiEnvironment(),
     pingService("attendr.dev", "https://attendr.dev"),
     pingService("dsabuddy.com", "https://dsabuddy.com"),
   ]);
 
-  const svg = renderDeskSvg({
-    commits,
-    env,
-    services: [attendr, dsabuddy],
-  });
-
   mkdirSync("dist", { recursive: true });
-  writeFileSync("dist/desk.svg", svg, "utf8");
-  console.log("Generated dist/desk.svg", {
-    commits: commits.map((c) => `${c.repo}@${c.sha} (${c.ago}): ${c.msg}`),
-    env,
+  writeFileSync("dist/desk.svg", renderDeskSvg({ commits: gh.commits, languages: gh.languages, env }), "utf8");
+  writeFileSync("dist/about.svg", renderAboutSvg({ gh, contribs, env }), "utf8");
+  writeFileSync("dist/projects.svg", renderProjectsSvg({ attendr, dsabuddy }), "utf8");
+  writeFileSync("dist/activity.svg", renderActivitySvg({ contribs }), "utf8");
+
+  console.log("Generated 4 SVG frames in dist/", {
+    commits: gh.commits.map((c) => `${c.repo}: ${c.msg}`),
+    languages: gh.languages.map((l) => `${l.name} (${l.count})`),
+    contribs: {
+      total: contribs.totalContributions,
+      currentStreak: contribs.currentStreak,
+      bestStreak: contribs.bestStreak,
+      days: contribs.days.length,
+    },
+    env: { phase: env.phase, timeStr: env.timeStr, temp: env.temp, aqi: env.aqi },
     services: [attendr, dsabuddy],
   });
 }

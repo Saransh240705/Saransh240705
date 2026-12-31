@@ -23,12 +23,12 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Generate live desk SVG
+      - name: Generate live desk & profile SVG frames
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/generate-desk.mjs
 
-      - name: Force-push SVG to orphan assets branch
+      - name: Force-push SVGs to orphan assets branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -36,7 +36,7 @@ jobs:
           git init -b assets
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add desk.svg
-          git commit -m "chore: refresh live desk.svg"
+          git add desk.svg about.svg projects.svg activity.svg
+          git commit -m "chore: refresh live profile SVG frames"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin assets
