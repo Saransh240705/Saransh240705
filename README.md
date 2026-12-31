@@ -1,8 +1,5 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/Saransh240705/Saransh240705/assets/desk.svg?v=2" alt="Saransh Verma — live retro pixel studio desk" width="100%" />
-  <br/>
-  <sub>The window shows live Delhi weather &amp; AQI · the clock ticks IST · the monitor scrolls my latest commits · each book is a language I write · updates every 30m → <a href="./scripts/generate-desk.mjs">source</a></sub>
-  <br/>
   <sub><a href="https://saransh-portfolio-theta.vercel.app/">Portfolio</a> · <a href="https://www.linkedin.com/in/saransh-verma-dev/">LinkedIn</a> · <a href="mailto:vsaransh6@gmail.com">Email</a></sub>
 </div>
 
