@@ -933,7 +933,7 @@ function renderAboutSvg({ gh, contribs, env }) {
   <!-- Intro Copy -->
   <text x="32" y="76" class="name">Saransh Verma</text>
   <text x="32" y="102" class="role">Full-Stack &amp; AI Engineer · B.Tech ICE @ NSUT &apos;28 · VP, The Debugging Society</text>
-  <text x="32" y="128" class="bio">Building shipped apps &amp; AI systems people actually use — Attendr (1,250+ students) &amp; DSABuddy (1,000+ users).</text>
+  <text x="32" y="128" class="bio">Building shipped apps &amp; AI systems people actually use — Attendr (1,450+ students) &amp; DSABuddy (1,000+ users).</text>
   <text x="32" y="148" class="bio">Stack: Node.js · PostgreSQL · Redis · GraphQL · TypeScript · LangChain &amp; RAG</text>
   <text x="32" y="176" class="meta">India · ${esc(gh.followers)} followers · ${esc(gh.publicRepos)} repos · ${esc(gh.totalStars)} stars · SIH &apos;25 · Adobe Express Finalist</text>
 
@@ -964,7 +964,7 @@ function renderProjectsSvg({ attendr, dsabuddy }) {
       name: "Attendr",
       line1: "Student app for NSUT: attendance, timetables,",
       line2: "academic calendar & notices hosted on AWS.",
-      leftTag: "1,250+ users",
+      leftTag: "1,450+ users",
       leftDot: "#38bdf8",
       rightTag: attendr.ok ? `attendr.dev · ${attendr.code} · ${attendr.ms}ms` : "attendr.dev · offline",
       rightColor: attendr.ok ? "#4ade80" : "#ef4444",
